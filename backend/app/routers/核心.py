@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
+from app.modules import 影子部分对齐 as 掩码
 from app.seed import 现在
 
 api = APIRouter()
@@ -33,7 +34,14 @@ def 总览():
     out = {
         "设备": c.execute("SELECT COUNT(*) n FROM 设备册").fetchone()["n"],
         "在线": c.execute("SELECT COUNT(*) n FROM 设备册 WHERE 在线='在线'").fetchone()["n"],
-        "影子已齐": c.execute("SELECT COUNT(*) n FROM 影子台 WHERE 对齐态='已齐'").fetchone()["n"],
+        "影子已齐": sum(
+            1 for r in c.execute("SELECT 设备键 FROM 影子台").fetchall()
+            if 掩码.取对齐(c, r["设备键"])["对齐态"] == "已齐"
+        ),
+        "影子部分已齐": sum(
+            1 for r in c.execute("SELECT 设备键 FROM 影子台").fetchall()
+            if 掩码.取对齐(c, r["设备键"])["对齐态"] == "部分已齐"
+        ),
         "在途指令": c.execute("SELECT COUNT(*) n FROM 指令廊 WHERE 状态='在途'").fetchone()["n"],
         "积压补投": c.execute("SELECT COUNT(*) n FROM 补投条 WHERE 状态='积压'").fetchone()["n"],
         "凭证轮次": c.execute("SELECT COUNT(*) n FROM 凭证轮").fetchone()["n"],
@@ -81,8 +89,8 @@ def 写设备(body: 设备入):
             (body.设备键, body.别名, body.凭证指纹, ts, ts),
         )
         c.execute(
-            "INSERT INTO 影子台(设备键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) "
-            "VALUES(?,'{}','{}','未齐',0,0,?)",
+            "INSERT INTO 影子台(设备键,期望载荷,上报载荷,对齐态,差异字段,判定掩码版,判定时,期望版,上报版,更新时) "
+            "VALUES(?,'{}','{}','未齐','[]',0,'',0,0,?)",
             (body.设备键, ts),
         )
     c.commit()
@@ -93,10 +101,15 @@ def 写设备(body: 设备入):
 @api.get("/影子台")
 def 列影子():
     c = 连接()
-    rows = [行(r) for r in c.execute(
+    rows = []
+    for r in c.execute(
         "SELECT s.*, d.别名, d.在线 FROM 影子台 s LEFT JOIN 设备册 d ON d.设备键=s.设备键 "
         "ORDER BY s.更新时 DESC"
-    ).fetchall()]
+    ).fetchall():
+        item = 行(r)
+        # 掩码或载荷变异后旧结论作废：列表也即时复算，不用缓存结论。
+        item["掩码口"] = 掩码.掩码口(c, r["设备键"])
+        rows.append(item)
     c.close()
     return rows
 
@@ -104,58 +117,127 @@ def 列影子():
 class 期望入(BaseModel):
     设备键: str
     期望载荷: dict = Field(default_factory=dict)
+    掩码版: int | None = None
 
 
 @api.post("/影子台/期望")
 def 写期望(body: 期望入):
-    c = 连接()
-    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
-        c.close()
-        raise HTTPException(400, "设备不在册")
-    ts = 现在()
-    影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
-    期望文 = json.dumps(body.期望载荷, ensure_ascii=False, sort_keys=True)
-    上报文 = 影["上报载荷"] if 影 else "{}"
-    对齐 = "已齐" if 期望文 == 上报文 else "未齐"
-    版 = (影["期望版"] + 1) if 影 else 1
-    c.execute(
-        "INSERT INTO 影子台(设备键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) VALUES(?,?,?,?,?,?,?) "
-        "ON CONFLICT(设备键) DO UPDATE SET 期望载荷=excluded.期望载荷,对齐态=excluded.对齐态,"
-        "期望版=excluded.期望版,更新时=excluded.更新时",
-        (body.设备键, 期望文, 上报文, 对齐, 版, 影["上报版"] if 影 else 0, ts),
-    )
-    c.commit()
-    c.close()
-    return {"ok": True, "对齐态": 对齐, "期望版": 版}
+    with 掩码.写事务() as c:
+        if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+            raise HTTPException(400, "设备不在册")
+        影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
+        if body.掩码版 is not None:
+            if body.掩码版 != 掩码.读取掩码(c, body.设备键)["版本"]:
+                raise HTTPException(409, "掩码版本已变更，本次期望写入失败闭；请重读掩码后重试")
+        ts = 现在()
+        return _写影(c, body.设备键, 影, "期望载荷", body.期望载荷, ts)
 
 
 class 上报入(BaseModel):
     设备键: str
     上报载荷: dict = Field(default_factory=dict)
+    掩码版: int
+
+
+def _写影(c, 设备键: str, 影, 位: str, 载荷: dict, ts: str):
+    文 = 掩码.序列(载荷)
+    报版 = 影["上报版"]
+    期版 = 影["期望版"]
+    if 位 == "期望载荷":
+        期版 += 1
+    else:
+        报版 += 1
+    期文 = 文 if 位 == "期望载荷" else 影["期望载荷"]
+    报文 = 文 if 位 == "上报载荷" else 影["上报载荷"]
+    c.execute(
+        "UPDATE 影子台 SET 期望载荷=?, 上报载荷=?, 期望版=?, 上报版=?, 更新时=? WHERE 设备键=?",
+        (期文, 报文, 期版, 报版, ts, 设备键),
+    )
+    结 = 掩码.刷新对齐(c, 设备键)
+    return {
+        "ok": True,
+        "对齐态": 结["对齐态"],
+        "差异字段": 结["差异字段"],
+        "掩码内差异": 结["掩码内差异"],
+        "掩码外差异": 结["掩码外差异"],
+        "掩码版": 结["掩码版"],
+        ("期望版" if 位 == "期望载荷" else "上报版"): (
+            期版 if 位 == "期望载荷" else 报版
+        ),
+    }
 
 
 @api.post("/影子台/上报")
 def 写上报(body: 上报入):
+    with 掩码.写事务() as c:
+        if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+            raise HTTPException(400, "设备不在册")
+        # 掩码变更与上报并发须失败闭：版本不符直接拒绝，不做「无掩码默契」。
+        现版 = 掩码.读取掩码(c, body.设备键)["版本"]
+        if body.掩码版 != 现版:
+            raise HTTPException(
+                409, f"掩码版本已变更（上报携带 {body.掩码版}，当前 {现版}）：失败闭，请重读掩码后重报"
+            )
+        影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
+        ts = 现在()
+        结果 = _写影(c, body.设备键, 影, "上报载荷", body.上报载荷, ts)
+        c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
+        return 结果
+
+
+class 掩码入(BaseModel):
+    设备键: str
+    掩码模式: str = 掩码.模式_字段集
+    掩码字段: list = Field(default_factory=list)
+
+
+@api.get("/掩码口")
+def 掩码口(设备键: str):
     c = 连接()
-    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+    if not c.execute("SELECT 1 FROM 影子台 WHERE 设备键=?", (设备键,)).fetchone():
         c.close()
-        raise HTTPException(400, "设备不在册")
-    ts = 现在()
-    影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
-    上报文 = json.dumps(body.上报载荷, ensure_ascii=False, sort_keys=True)
-    期望文 = 影["期望载荷"] if 影 else "{}"
-    对齐 = "已齐" if 期望文 == 上报文 else "未齐"
-    版 = (影["上报版"] + 1) if 影 else 1
-    c.execute(
-        "INSERT INTO 影子台(设备键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) VALUES(?,?,?,?,?,?,?) "
-        "ON CONFLICT(设备键) DO UPDATE SET 上报载荷=excluded.上报载荷,对齐态=excluded.对齐态,"
-        "上报版=excluded.上报版,更新时=excluded.更新时",
-        (body.设备键, 期望文, 上报文, 对齐, 影["期望版"] if 影 else 0, 版, ts),
-    )
-    c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
-    c.commit()
+        raise HTTPException(404, "设备不在影子台")
+    out = 掩码.掩码口(c, 设备键)
+    out["掩码史"] = [
+        行(r) for r in c.execute(
+            "SELECT * FROM 掩码版史 WHERE 设备键=? ORDER BY 版本 DESC", (设备键,)
+        ).fetchall()
+    ]
     c.close()
-    return {"ok": True, "对齐态": 对齐, "上报版": 版}
+    return out
+
+
+@api.post("/掩码口")
+def 设掩码(body: 掩码入):
+    with 掩码.写事务() as c:
+        if not c.execute("SELECT 1 FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone():
+            raise HTTPException(404, "设备不在影子台")
+        结 = 掩码.保存掩码(c, body.设备键, body.掩码模式, body.掩码字段)
+        if not 结["ok"]:
+            raise HTTPException(422, {"valid": False, "原因": 结["原因"]})
+        out = {
+            "ok": True,
+            "valid": True,
+            "掩码模式": 结["掩码模式"],
+            "掩码字段": 结["掩码字段"],
+            "掩码版": 结["掩码版"],
+            "对齐态": 结["对齐"]["对齐态"],
+            "差异字段": 结["对齐"]["差异字段"],
+            "掩码口": 掩码.掩码口(c, body.设备键),
+        }
+        return out
+
+
+@api.get("/掩码口/版本史")
+def 掩码版本史(设备键: str):
+    c = 连接()
+    rows = [
+        行(r) for r in c.execute(
+            "SELECT * FROM 掩码版史 WHERE 设备键=? ORDER BY 版本 DESC", (设备键,)
+        ).fetchall()
+    ]
+    c.close()
+    return rows
 
 
 @api.get("/指令廊")
@@ -346,9 +428,22 @@ def 对影验(设备键: str | None = None):
         ).fetchone()
         说明 = []
         ok = True
-        if not 影 or 影["对齐态"] != "已齐":
+        # 与掩码口同源：即时复算，不读可能过期的影子台结论。
+        掩口 = 掩码.掩码口(c, 键) if 影 else None
+        对齐态 = 掩口["对齐态"] if 掩口 else "无"
+        掩内差异 = 掩口["掩码内差异"] if 掩口 else []
+        掩外差异 = 掩口["掩码外差异"] if 掩口 else []
+        # 字段集模式下「部分已齐」= 掩码内已齐、仅掩码外有差异，业务字段到位，视为通过。
+        if not 影 or not 掩口["valid"] or 掩内差异 or 对齐态 == "未齐":
             ok = False
-            说明.append("影子未齐")
+            if 掩口 and not 掩口["valid"]:
+                说明.append("影子掩码无效：" + (掩口["原因"] or "失败闭"))
+            else:
+                说明.append("影子未齐")
+        if 掩内差异:
+            说明.append("掩码内差异：" + "、".join(掩内差异))
+        if 掩外差异:
+            说明.append("掩码外差异（不影响已齐）：" + "、".join(掩外差异))
         if 在途 > 0:
             ok = False
             说明.append(f"仍有{在途}条在途")
@@ -359,13 +454,22 @@ def 对影验(设备键: str | None = None):
             ok = False
             说明.append("凭证轮与在册指纹不一致")
         if ok:
-            说明.append("影子已齐 · 指令无在途积压 · 凭证一致")
+            if 对齐态 == "部分已齐":
+                说明.append("掩码内已齐（部分已齐）· 指令无在途积压 · 凭证一致")
+            else:
+                说明.append("影子已齐 · 指令无在途积压 · 凭证一致")
         结果.append(
             {
                 "设备键": 键,
                 "别名": d["别名"],
                 "通过": ok,
-                "对齐态": 影["对齐态"] if 影 else "无",
+                "对齐态": 对齐态,
+                "掩码模式": 掩口["掩码模式"] if 掩口 else "无",
+                "掩码版": 掩口["掩码版"] if 掩口 else 0,
+                "掩码字段": 掩口["掩码字段"] if 掩口 else [],
+                "差异字段": 掩口["差异字段"] if 掩口 else [],
+                "掩码内差异": 掩口["掩码内差异"] if 掩口 else [],
+                "掩码外差异": 掩口["掩码外差异"] if 掩口 else [],
                 "在线": d["在线"],
                 "凭证指纹": d["凭证指纹"],
                 "说明": "；".join(说明),
@@ -387,9 +491,20 @@ def 演示期望():
     return 写期望(期望入(**data))
 
 
+@api.post("/演示/掩码")
+def 演示掩码():
+    data = _读预置("预置掩码")
+    return 设掩码(掩码入(**data))
+
+
 @api.post("/演示/上报")
 def 演示上报():
     data = _读预置("预置上报")
+    if "掩码版" not in data:
+        # 演示口显式取当前掩码版；真实上报口仍要求端侧携带，缺失即失败闭。
+        c = 连接()
+        data["掩码版"] = 掩码.读取掩码(c, data["设备键"])["版本"]
+        c.close()
     return 写上报(上报入(**data))
 
 
@@ -401,12 +516,13 @@ def 演示下发():
 
 @api.post("/演示/对影闭环")
 def 演示对影闭环():
-    """0-1：入册 → 期望/上报对齐 → 在线送达 → 断线积压 → 重连补投 → 轮换后旧证拒令。"""
+    """0-1：入册 → 设掩码 → 期望/上报部分对齐 → 送达 → 断线积压 → 补投 → 轮换后旧证拒令。"""
     设备 = _读预置("预置设备")
     写设备(设备入(**设备))
     键 = 设备["设备键"]
+    演示掩码()
     写期望(期望入(**_读预置("预置期望")))
-    写上报(上报入(**_读预置("预置上报")))
+    演示上报()
     直达 = 下发指令(指令入(**_读预置("预置指令")))
     断线(断线入(设备键=键))
     积压 = 下发指令(

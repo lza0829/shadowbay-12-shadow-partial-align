@@ -14,7 +14,6 @@ STUBS = [
     "网关代理转发",
     "指令优先级插队",
     "离线容量闸",
-    "影子部分对齐",
     "轮换双持窗",
     "补投失败隔离",
     "设备吊销涟漪",
@@ -39,9 +38,27 @@ CREATE TABLE IF NOT EXISTS 影子台 (
   期望载荷 TEXT NOT NULL DEFAULT '{}',
   上报载荷 TEXT NOT NULL DEFAULT '{}',
   对齐态 TEXT NOT NULL DEFAULT '未齐',
+  差异字段 TEXT NOT NULL DEFAULT '[]',
+  判定掩码版 INTEGER NOT NULL DEFAULT 0,
+  判定时 TEXT NOT NULL DEFAULT '',
   期望版 INTEGER NOT NULL DEFAULT 0,
   上报版 INTEGER NOT NULL DEFAULT 0,
   更新时 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 掩码表 (
+  设备键 TEXT PRIMARY KEY,
+  模式 TEXT NOT NULL DEFAULT '字段集',
+  字段 TEXT NOT NULL DEFAULT '[]',
+  版本 INTEGER NOT NULL DEFAULT 0,
+  更新时 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 掩码版史 (
+  设备键 TEXT NOT NULL,
+  版本 INTEGER NOT NULL,
+  模式 TEXT NOT NULL,
+  字段 TEXT NOT NULL,
+  存档时 TEXT NOT NULL,
+  PRIMARY KEY (设备键, 版本)
 );
 CREATE TABLE IF NOT EXISTS 指令廊 (
   令号 TEXT PRIMARY KEY,
@@ -85,6 +102,15 @@ def 现在() -> str:
 def 初始化库() -> None:
     c = 连接()
     c.executescript(建表)
+    列们 = {r["name"] for r in c.execute("PRAGMA table_info(影子台)").fetchall()}
+    补列 = {
+        "差异字段": "TEXT NOT NULL DEFAULT '[]'",
+        "判定掩码版": "INTEGER NOT NULL DEFAULT 0",
+        "判定时": "TEXT NOT NULL DEFAULT ''",
+    }
+    for 列名, 声明 in 补列.items():
+        if 列名 not in 列们:
+            c.execute(f"ALTER TABLE 影子台 ADD COLUMN {列名} {声明}")
     c.execute("DELETE FROM 空桩")
     c.executemany("INSERT INTO 空桩(名, 状态) VALUES (?, ?)", [(s, "空桩") for s in STUBS])
     c.commit()
